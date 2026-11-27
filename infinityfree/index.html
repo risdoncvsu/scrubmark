@@ -994,16 +994,24 @@
       const inviteVideoId = urlParams.get('v');
 
       try {
-        const savedGuest = localStorage.getItem('scrubmark_guest');
-        if (savedGuest) currentUser = JSON.parse(savedGuest);
+        const savedUser = localStorage.getItem('scrubmark_user') || localStorage.getItem('scrubmark_guest');
+        if (savedUser) currentUser = JSON.parse(savedUser);
       } catch (e) {}
 
       try {
-        const res = await fetch('api.php?action=me');
-        if (res.ok) currentUser = await res.json();
+        const res = await fetch('api.php?action=me', {
+          headers: {
+            'x-user-id': currentUser?.id || '',
+            'x-user-name': currentUser?.name || ''
+          }
+        });
+        if (res.ok) {
+          currentUser = await res.json();
+          localStorage.setItem('scrubmark_user', JSON.stringify(currentUser));
+        }
       } catch (e) {}
 
-      if (inviteVideoId) {
+      if (inviteVideoId && inviteVideoId !== 'undefined' && inviteVideoId !== 'null') {
         if (currentUser) {
           openReview(inviteVideoId);
         } else {
@@ -1612,7 +1620,10 @@
           const data = await res.json();
           if (!res.ok) throw new Error(data.error || 'Registration failed');
           currentUser = data;
-          showDashboard();
+          localStorage.setItem('scrubmark_user', JSON.stringify(currentUser));
+          const vid = new URLSearchParams(window.location.search).get('v');
+          if (vid && vid !== 'undefined' && vid !== 'null') openReview(vid);
+          else showDashboard();
         } catch (err) {
           showAuthError(err.message);
         }
@@ -1626,7 +1637,10 @@
           const data = await res.json();
           if (!res.ok) throw new Error(data.error || 'Login failed');
           currentUser = data;
-          showDashboard();
+          localStorage.setItem('scrubmark_user', JSON.stringify(currentUser));
+          const vid = new URLSearchParams(window.location.search).get('v');
+          if (vid && vid !== 'undefined' && vid !== 'null') openReview(vid);
+          else showDashboard();
         } catch (err) {
           showAuthError(err.message);
         }
@@ -1644,15 +1658,45 @@
         await fetch('api.php?action=logout');
       } catch (e) {}
       currentUser = null;
+      localStorage.removeItem('scrubmark_user');
       localStorage.removeItem('scrubmark_guest');
       showAuth();
     }
 
+    function getLocalCachedVideos() {
+      try {
+        return JSON.parse(localStorage.getItem('scrubmark_local_videos') || '{}');
+      } catch (e) {
+        return {};
+      }
+    }
+
+    function saveLocalCachedVideo(videoObj) {
+      if (!videoObj || !videoObj.id) return;
+      try {
+        const map = getLocalCachedVideos();
+        map[videoObj.id] = videoObj;
+        localStorage.setItem('scrubmark_local_videos', JSON.stringify(map));
+      } catch (e) {}
+    }
+
     async function loadVideos() {
       try {
-        const res = await fetch('api.php?action=videos');
-        if (!res.ok) return;
-        const videos = await res.json();
+        const res = await fetch('api.php?action=videos', {
+          headers: {
+            'x-user-id': currentUser?.id || '',
+            'x-user-name': currentUser?.name || ''
+          }
+        });
+        let videos = [];
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data)) {
+            videos = data;
+            videos.forEach(v => saveLocalCachedVideo(v));
+          }
+        }
+
         const container = document.getElementById('videosList');
         const emptyMsg = document.getElementById('noVideosMsg');
         container.innerHTML = '';
@@ -1664,17 +1708,22 @@
         emptyMsg.classList.add('hidden');
 
         videos.forEach(v => {
+          const isDrive = v.source_type === 'google_drive' || (v.youtube_video_id && v.youtube_video_id.length > 20);
+          const thumbUrl = isDrive
+            ? `api.php?action=proxy_thumbnail&type=google_drive&id=${encodeURIComponent(v.youtube_video_id)}`
+            : `https://img.youtube.com/vi/${v.youtube_video_id}/mqdefault.jpg`;
+
           const card = document.createElement('div');
           card.className = 'bg-neutral-900 border border-neutral-800 rounded-xl overflow-hidden hover:border-purple-500/50 transition-all cursor-pointer flex flex-col group';
           card.onclick = () => openReview(v.id);
           card.innerHTML = `
             <div class="aspect-video bg-neutral-950 relative overflow-hidden">
-              <img src="https://img.youtube.com/vi/${v.youtube_video_id}/mqdefault.jpg" alt="${v.project_name}" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" onerror="this.src='data:image/svg+xml;utf8,<svg xmlns=\\'http://www.w3.org/2000/svg\\' width=\\'300\\' height=\\'170\\' fill=\\'%23171717\\'><text x=\\'50%\\' y=\\'50%\\' dominant-baseline=\\'middle\\' text-anchor=\\'middle\\' fill=\\'%23737373\\' font-family=\\'sans-serif\\' font-size=\\'14\\'>Video Review</text></svg>'">
+              <img src="${thumbUrl}" alt="${v.project_name}" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" onerror="this.src='data:image/svg+xml;utf8,<svg xmlns=\\'http://www.w3.org/2000/svg\\' width=\\'300\\' height=\\'170\\' fill=\\'%23171717\\'><text x=\\'50%\\' y=\\'50%\\' dominant-baseline=\\'middle\\' text-anchor=\\'middle\\' fill=\\'%23737373\\' font-family=\\'sans-serif\\' font-size=\\'14\\'>Video Review</text></svg>'">
             </div>
             <div class="p-4 flex-1 flex flex-col justify-between">
               <div>
                 <h3 class="font-semibold text-white text-sm group-hover:text-purple-300 transition-colors line-clamp-1">${v.project_name}</h3>
-                <p class="text-xs text-neutral-400 mt-1">Owner: ${v.owner_name}</p>
+                <p class="text-xs text-neutral-400 mt-1">Owner: ${v.owner_name || (currentUser ? currentUser.name : 'Creator')}</p>
               </div>
               <div class="mt-3 pt-3 border-t border-neutral-800/80 flex items-center justify-between text-[11px] text-neutral-500">
                 <span>Click to review</span>
@@ -1703,26 +1752,59 @@
       const errEl = document.getElementById('addVideoError');
       errEl.classList.add('hidden');
 
-      let ytId = '';
-      const ytMatch = url.match(/(?:youtu\.be\/|youtube\.com\/(?:embed\/|v\/|watch\?v=|watch\?.+&v=))([\w-]{11})/);
-      if (ytMatch) {
-        ytId = ytMatch[1];
+      let sourceId = '';
+      let sourceType = 'youtube';
+
+      const ytMatch = url.match(/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?|shorts)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/i);
+      const driveMatch = url.match(/(?:drive|docs)\.google\.com\/(?:file\/d\/|open\?id=|uc\?id=)([a-zA-Z0-9_-]{20,})/i)
+        || url.match(/[?&]id=([a-zA-Z0-9_-]{20,})/i)
+        || url.match(/\/file\/d\/([a-zA-Z0-9_-]+)/i);
+
+      if (ytMatch && ytMatch[1]) {
+        sourceId = ytMatch[1];
+        sourceType = 'youtube';
+      } else if (driveMatch && driveMatch[1]) {
+        sourceId = driveMatch[1];
+        sourceType = 'google_drive';
       } else {
-        errEl.innerText = 'Please enter a valid YouTube video URL.';
+        errEl.innerText = 'Please enter a valid YouTube or Google Drive video URL.';
         errEl.classList.remove('hidden');
         return;
       }
 
       try {
-        const res = await fetch('api.php?action=videos', {
+        const res = await fetch('api.php?action=add_video', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ project_name: name, youtube_video_id: ytId, source_type: 'youtube' })
+          headers: {
+            'Content-Type': 'application/json',
+            'x-user-id': currentUser?.id || '',
+            'x-user-name': currentUser?.name || ''
+          },
+          body: JSON.stringify({
+            project_name: name,
+            video_url: url,
+            youtube_video_id: sourceId,
+            source_type: sourceType
+          })
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Failed to create video project');
+
+        const createdId = data.id || ('local_' + Date.now());
+        const videoObj = {
+          id: createdId,
+          project_name: name,
+          youtube_video_id: sourceId,
+          source_type: sourceType,
+          user_id: currentUser?.id || 'creator',
+          owner_name: currentUser?.name || 'Creator'
+        };
+        saveLocalCachedVideo(videoObj);
+
+        document.getElementById('newProjectName').value = '';
+        document.getElementById('newYoutubeUrl').value = '';
         toggleAddVideoModal(false);
-        openReview(data.id);
+        openReview(createdId);
       } catch (err) {
         errEl.innerText = err.message;
         errEl.classList.remove('hidden');
@@ -1730,7 +1812,13 @@
     }
 
     async function openReview(vidId) {
-      history.pushState(null, '', `/?v=${vidId}`);
+      if (!vidId || vidId === 'undefined' || vidId === 'null') {
+        if (currentUser && !currentUser.id.startsWith('client_')) showDashboard();
+        else showAuth();
+        return;
+      }
+
+      history.pushState(null, '', `/?v=${encodeURIComponent(vidId)}`);
       document.getElementById('demoView').classList.add('hidden');
       document.getElementById('authView').classList.add('hidden');
       document.getElementById('dashboardView').classList.add('hidden');
@@ -1739,17 +1827,56 @@
       const userDisplay = document.getElementById('reviewUserDisplay');
       if (userDisplay && currentUser) userDisplay.innerText = currentUser.name;
 
+      let loadedVideo = null;
+
       try {
-        const res = await fetch(`api.php?action=video&id=${vidId}`);
-        if (!res.ok) throw new Error('Video not found');
-        currentVideo = await res.json();
-        document.getElementById('reviewProjectName').innerText = currentVideo.project_name;
-        loadComments(vidId);
-        initPlayer(currentVideo.youtube_video_id);
+        const res = await fetch(`api.php?action=video&id=${encodeURIComponent(vidId)}`, {
+          headers: {
+            'x-user-id': currentUser?.id || '',
+            'x-user-name': currentUser?.name || ''
+          }
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.id && !data.error) {
+            loadedVideo = data;
+            saveLocalCachedVideo(loadedVideo);
+          }
+        }
       } catch (e) {
-        alert('Could not load video review room.');
-        closeReview();
+        console.warn('API video fetch error, checking fallback cache:', e);
       }
+
+      // Fallback 1: Built-in sample cut demo link (?v=sample-cut-demo)
+      if (!loadedVideo && vidId === 'sample-cut-demo') {
+        loadedVideo = {
+          id: 'sample-cut-demo',
+          project_name: 'Cyberpunk City Edit (Sample Cut)',
+          youtube_video_id: '3iRUwVzRDZQ',
+          source_type: 'youtube',
+          user_id: 'demo_owner',
+          owner_name: 'ScrubMark Demo'
+        };
+      }
+
+      // Fallback 2: Locally cached video created in this browser
+      if (!loadedVideo) {
+        const cachedMap = getLocalCachedVideos();
+        if (cachedMap[vidId]) {
+          loadedVideo = cachedMap[vidId];
+        }
+      }
+
+      if (!loadedVideo) {
+        alert('Could not load video review room. Please check that the review link is valid.');
+        closeReview();
+        return;
+      }
+
+      currentVideo = loadedVideo;
+      document.getElementById('reviewProjectName').innerText = currentVideo.project_name;
+      loadComments(vidId);
+      initPlayer(currentVideo.youtube_video_id, currentVideo.source_type);
       lucide.createIcons();
     }
 
@@ -1758,6 +1885,7 @@
       if (ytPlayer && typeof ytPlayer.destroy === 'function') {
         try { ytPlayer.destroy(); } catch (e) {}
       }
+      ytPlayer = null;
       currentVideo = null;
       if (push) history.pushState(null, '', '/');
       if (currentUser && !currentUser.id.startsWith('client_')) {
@@ -1767,8 +1895,25 @@
       }
     }
 
-    function initPlayer(ytId) {
+    function initPlayer(videoId, sourceType = 'youtube') {
       const container = document.getElementById('youtubePlayerContainer');
+      if (tickerInterval) clearInterval(tickerInterval);
+      currentLiveTimestamp = 0;
+
+      const isDrive = sourceType === 'google_drive' || (videoId && videoId.length > 20);
+      if (isDrive) {
+        ytPlayer = null;
+        container.innerHTML = `
+          <iframe
+            src="https://drive.google.com/file/d/${encodeURIComponent(videoId)}/preview"
+            class="w-full h-full border-0"
+            allow="autoplay; fullscreen"
+            allowfullscreen
+          ></iframe>
+        `;
+        return;
+      }
+
       container.innerHTML = '<div id="ytPlayerElement"></div>';
 
       function createYt() {
@@ -1777,7 +1922,7 @@
           return;
         }
         ytPlayer = new YT.Player('ytPlayerElement', {
-          videoId: ytId,
+          videoId: videoId,
           width: '100%',
           height: '100%',
           playerVars: {
@@ -1830,19 +1975,34 @@
       const entered = prompt('Enter timestamp to jump to (e.g. 1:25 or 45):', currentFormatted);
       if (entered) {
         const parsed = parseTimeString(entered);
-        if (parsed !== null && ytPlayer && typeof ytPlayer.seekTo === 'function') {
-          ytPlayer.seekTo(parsed, true);
+        if (parsed !== null) {
+          currentLiveTimestamp = parsed;
+          const formatted = formatTime(currentLiveTimestamp);
+          const badge = document.getElementById('liveTimestampBadgeText');
+          if (badge) badge.innerText = formatted;
+          const quick = document.getElementById('quickLiveTime');
+          if (quick) quick.innerText = formatted;
+          if (ytPlayer && typeof ytPlayer.seekTo === 'function') {
+            ytPlayer.seekTo(parsed, true);
+          }
         }
       }
     }
 
     async function loadComments(vidId) {
       try {
-        const res = await fetch(`api.php?action=comments&video_id=${vidId}`);
-        if (!res.ok) return;
-        currentNotes = await res.json();
-        renderNotes();
+        const res = await fetch(`api.php?action=comments&video_id=${encodeURIComponent(vidId)}`);
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data)) {
+            currentNotes = data;
+            renderNotes();
+            return;
+          }
+        }
       } catch (e) {}
+      currentNotes = [];
+      renderNotes();
     }
 
     function renderNotes() {
@@ -1857,8 +2017,9 @@
           n.is_resolved ? 'bg-neutral-950/40 border-neutral-850 opacity-60' : 'bg-neutral-900 border-neutral-800 hover:border-purple-500/50'
         }`;
         card.onclick = () => {
+          currentLiveTimestamp = Number(n.timestamp_seconds) || 0;
           if (ytPlayer && typeof ytPlayer.seekTo === 'function') {
-            ytPlayer.seekTo(n.timestamp_seconds, true);
+            ytPlayer.seekTo(currentLiveTimestamp, true);
           }
         };
         card.innerHTML = `
@@ -1883,7 +2044,7 @@
       const author = currentUser ? currentUser.name : 'Reviewer';
 
       try {
-        const res = await fetch(`api.php?action=comments&video_id=${currentVideo.id}`, {
+        const res = await fetch(`api.php?action=add_comment&video_id=${encodeURIComponent(currentVideo.id)}`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1891,6 +2052,7 @@
             'x-user-name': author
           },
           body: JSON.stringify({
+            video_id: currentVideo.id,
             content: content,
             timestamp_seconds: timestamp,
             author_name: author

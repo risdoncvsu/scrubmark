@@ -18,6 +18,7 @@ interface VideoReviewProps {
 
 export function VideoReview({ videoId, user, onBack, onOpenTour }: VideoReviewProps) {
   const [video, setVideo] = useState<Video | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [comments, setComments] = useState<Comment[]>([]);
   const [newComment, setNewComment] = useState('');
   const [currentTimestamp, setCurrentTimestamp] = useState(0);
@@ -39,15 +40,38 @@ export function VideoReview({ videoId, user, onBack, onOpenTour }: VideoReviewPr
   const isDrive = video ? (video.source_type === 'google_drive' || (video.youtube_video_id && video.youtube_video_id.length > 20)) : false;
 
   const fetchVideoData = async () => {
+    setLoadError(null);
     try {
       const [vidRes, comRes] = await Promise.all([
-        fetch(`/api/videos/${videoId}`, { headers: { 'x-user-id': user.id, 'x-user-name': user.name } }),
-        fetch(`/api/videos/${videoId}/comments`, { headers: { 'x-user-id': user.id, 'x-user-name': user.name } })
+        fetch(`/api/videos/${encodeURIComponent(videoId)}`, { headers: { 'x-user-id': user.id, 'x-user-name': user.name } }),
+        fetch(`/api/videos/${encodeURIComponent(videoId)}/comments`, { headers: { 'x-user-id': user.id, 'x-user-name': user.name } })
       ]);
-      setVideo(await vidRes.json());
-      setComments(await comRes.json());
+      if (!vidRes.ok) {
+        if (videoId === 'sample-cut-demo') {
+          setVideo({
+            id: 'sample-cut-demo',
+            youtube_video_id: '3iRUwVzRDZQ',
+            source_type: 'youtube',
+            project_name: 'Cyberpunk City Edit (Sample Cut)',
+            user_id: 'demo_owner',
+            owner_name: 'ScrubMark Demo',
+            created_at: new Date().toISOString()
+          });
+          setComments([]);
+          return;
+        }
+        setLoadError('Could not load video review room. The review link may be invalid or the project was removed.');
+        return;
+      }
+      const vidData = await vidRes.json();
+      setVideo(vidData);
+      if (comRes.ok) {
+        const comData = await comRes.json();
+        setComments(Array.isArray(comData) ? comData : []);
+      }
     } catch (e) {
       console.error(e);
+      setLoadError('Could not load video review room.');
     }
   };
 
@@ -257,6 +281,20 @@ export function VideoReview({ videoId, user, onBack, onOpenTour }: VideoReviewPr
       playerRef.current.playVideo();
     }
   };
+
+  if (loadError) {
+    return (
+      <div className="min-h-screen bg-neutral-950 text-white flex flex-col items-center justify-center p-6 text-center space-y-4">
+        <p className="text-neutral-300 text-sm max-w-md">{loadError}</p>
+        <button
+          onClick={onBack}
+          className="px-4 py-2 rounded-lg bg-purple-600 hover:bg-purple-500 text-white text-xs font-medium transition-colors cursor-pointer"
+        >
+          Back to Workspace
+        </button>
+      </div>
+    );
+  }
 
   if (!video) return <div className="p-8 text-center text-neutral-500">Loading video workspace...</div>;
 

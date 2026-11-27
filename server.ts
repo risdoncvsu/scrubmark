@@ -216,7 +216,20 @@ async function startServer() {
 
   // GET /api/videos/:id - Show a single video
   app.get('/api/videos/:id', (req, res) => {
-    const video = db.videos.find(v => v.id === req.params.id);
+    let video = db.videos.find(v => v.id === req.params.id);
+    if (!video && req.params.id === 'sample-cut-demo') {
+      video = {
+        id: 'sample-cut-demo',
+        youtube_video_id: '3iRUwVzRDZQ',
+        source_type: 'youtube',
+        project_name: 'Cyberpunk City Edit (Sample Cut)',
+        user_id: 'demo_owner',
+        owner_name: 'ScrubMark Demo',
+        created_at: new Date().toISOString()
+      };
+      db.videos.push(video);
+      saveDb();
+    }
     if (!video) return res.status(404).json({ error: 'Not found' });
     res.json(video);
   });

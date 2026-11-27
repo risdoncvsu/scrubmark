@@ -130,24 +130,110 @@ switch ($action) {
         break;
 
     // -------------------------------------------------------------
-    // VIDEOS: LIST VIDEOS FOR AUTHENTICATED USER
+    // VIDEOS: LIST VIDEOS (GET) OR CREATE VIDEO (POST)
     // -------------------------------------------------------------
     case 'videos':
+    case 'add_video':
+        if ($action === 'videos' && $method === 'GET') {
+            $user = getCurrentUser();
+            if (!$user) {
+                jsonResponse(['error' => 'Unauthorized: Please log in'], 401);
+            }
+            $userId = $user['id'];
+            try {
+                $stmt = $db->prepare("SELECT id, youtube_video_id, COALESCE(source_type, 'youtube') as source_type, project_name, user_id, owner_name, created_at FROM videos WHERE user_id = ? ORDER BY created_at DESC");
+                $stmt->execute([$userId]);
+                $videos = $stmt->fetchAll();
+            } catch (Exception $e) {
+                $stmt = $db->prepare('SELECT id, youtube_video_id, project_name, user_id, owner_name, created_at FROM videos WHERE user_id = ? ORDER BY created_at DESC');
+                $stmt->execute([$userId]);
+                $videos = $stmt->fetchAll();
+            }
+            jsonResponse($videos);
+            break;
+        }
+
+        if ($method !== 'POST') jsonResponse(['error' => 'Method not allowed'], 405);
         $user = getCurrentUser();
-        if (!$user) {
-            jsonResponse(['error' => 'Unauthorized: Please log in'], 401);
+        if (!$user) jsonResponse(['error' => 'Unauthorized. Please log in.'], 401);
+
+        $projectName = trim($body['project_name'] ?? '');
+        $videoUrl = trim($body['video_url'] ?? $body['youtube_url'] ?? '');
+        $directVideoId = trim($body['youtube_video_id'] ?? '');
+        $requestedSourceType = trim($body['source_type'] ?? '');
+
+        if (empty($projectName)) {
+            jsonResponse(['error' => 'Project name is required'], 400);
         }
-        $userId = $user['id'];
+
+        $sourceType = !empty($requestedSourceType) ? $requestedSourceType : 'youtube';
+        $sourceId = null;
+
+        // If frontend already extracted and passed youtube_video_id directly
+        if (!empty($directVideoId) && empty($videoUrl)) {
+            $sourceId = $directVideoId;
+            if (empty($requestedSourceType)) {
+                $sourceType = (strlen($directVideoId) > 20) ? 'google_drive' : 'youtube';
+            }
+        } elseif (!empty($videoUrl)) {
+            // 1. YouTube Match (supports watch, share, embed, shorts)
+            if (preg_match('/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?|shorts)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/i', $videoUrl, $match)) {
+                $sourceType = 'youtube';
+                $sourceId = $match[1];
+            }
+            // 2. Google Drive Match
+            elseif (
+                preg_match('/(?:drive|docs)\.google\.com\/(?:file\/d\/|open\?id=|uc\?id=)([a-zA-Z0-9_-]{20,})/i', $videoUrl, $match) ||
+                preg_match('/[?&]id=([a-zA-Z0-9_-]{20,})/i', $videoUrl, $match) ||
+                preg_match('/\/file\/d\/([a-zA-Z0-9_-]+)/i', $videoUrl, $match)
+            ) {
+                $sourceType = 'google_drive';
+                $sourceId = $match[1];
+            }
+            // 3. Direct Video Link Match
+            elseif (preg_match('/^https?:\/\/.*?\.(mp4|webm|mov|ogg)(\?.*)?$/i', $videoUrl)) {
+                $sourceType = 'direct';
+                $sourceId = $videoUrl;
+            }
+            // 4. Fallback if youtube_video_id was also provided alongside URL
+            elseif (!empty($directVideoId)) {
+                $sourceId = $directVideoId;
+            } else {
+                jsonResponse(['error' => 'Please provide a valid YouTube URL or Google Drive link.'], 400);
+            }
+        } else {
+            jsonResponse(['error' => 'Project name and Video URL are required'], 400);
+        }
+
+        // Ensure the user exists in the `users` table so fk_videos_user never fails
         try {
-            $stmt = $db->prepare("SELECT id, youtube_video_id, COALESCE(source_type, 'youtube') as source_type, project_name, user_id, owner_name, created_at FROM videos WHERE user_id = ? ORDER BY created_at DESC");
-            $stmt->execute([$userId]);
-            $videos = $stmt->fetchAll();
+            $uCheck = $db->prepare('SELECT id FROM users WHERE id = ?');
+            $uCheck->execute([$user['id']]);
+            if (!$uCheck->fetch()) {
+                $placeholderEmail = $user['email'] ?? ($user['id'] . '@scrubmark.local');
+                $placeholderPass = password_hash(bin2hex(random_bytes(8)), PASSWORD_BCRYPT);
+                $uInsert = $db->prepare('INSERT IGNORE INTO users (id, name, email, password) VALUES (?, ?, ?, ?)');
+                $uInsert->execute([$user['id'], $user['name'] ?? 'Creator', $placeholderEmail, $placeholderPass]);
+            }
+        } catch (Exception $e) {}
+
+        $videoId = bin2hex(random_bytes(16));
+        try {
+            $stmt = $db->prepare('INSERT INTO videos (id, youtube_video_id, source_type, project_name, user_id, owner_name) VALUES (?, ?, ?, ?, ?, ?)');
+            $stmt->execute([$videoId, $sourceId, $sourceType, $projectName, $user['id'], $user['name']]);
         } catch (Exception $e) {
-            $stmt = $db->prepare('SELECT id, youtube_video_id, project_name, user_id, owner_name, created_at FROM videos WHERE user_id = ? ORDER BY created_at DESC');
-            $stmt->execute([$userId]);
-            $videos = $stmt->fetchAll();
+            $stmt = $db->prepare('INSERT INTO videos (id, youtube_video_id, project_name, user_id, owner_name) VALUES (?, ?, ?, ?, ?)');
+            $stmt->execute([$videoId, $sourceId, $projectName, $user['id'], $user['name']]);
         }
-        jsonResponse($videos);
+
+        jsonResponse([
+            'id' => $videoId,
+            'youtube_video_id' => $sourceId,
+            'source_type' => $sourceType,
+            'project_name' => $projectName,
+            'user_id' => $user['id'],
+            'owner_name' => $user['name']
+        ], 201);
         break;
 
     // -------------------------------------------------------------
@@ -183,7 +269,11 @@ switch ($action) {
     // VIDEOS: GET SINGLE VIDEO
     // -------------------------------------------------------------
     case 'video':
-        $id = $_GET['id'] ?? '';
+        $id = trim($_GET['id'] ?? '');
+        if (empty($id) || $id === 'undefined' || $id === 'null') {
+            jsonResponse(['error' => 'Valid Video ID is required'], 400);
+        }
+
         try {
             $stmt = $db->prepare("SELECT id, youtube_video_id, COALESCE(source_type, 'youtube') as source_type, project_name, user_id, owner_name, created_at FROM videos WHERE id = ?");
             $stmt->execute([$id]);
@@ -193,6 +283,27 @@ switch ($action) {
             $stmt->execute([$id]);
             $video = $stmt->fetch();
         }
+
+        // Built-in support for the Demo share link (?v=sample-cut-demo)
+        if (!$video && $id === 'sample-cut-demo') {
+            try {
+                $uInsert = $db->prepare('INSERT IGNORE INTO users (id, name, email, password) VALUES (?, ?, ?, ?)');
+                $uInsert->execute(['demo_owner', 'ScrubMark Demo', 'demo@scrubmark.local', 'demo']);
+                $vInsert = $db->prepare("INSERT IGNORE INTO videos (id, youtube_video_id, source_type, project_name, user_id, owner_name) VALUES ('sample-cut-demo', '3iRUwVzRDZQ', 'youtube', 'Cyberpunk City Edit (Sample Cut)', 'demo_owner', 'ScrubMark Demo')");
+                $vInsert->execute();
+            } catch (Exception $e) {}
+
+            $video = [
+                'id' => 'sample-cut-demo',
+                'youtube_video_id' => '3iRUwVzRDZQ',
+                'source_type' => 'youtube',
+                'project_name' => 'Cyberpunk City Edit (Sample Cut)',
+                'user_id' => 'demo_owner',
+                'owner_name' => 'ScrubMark Demo',
+                'created_at' => date('Y-m-d H:i:s')
+            ];
+        }
+
         if (!$video) {
             jsonResponse(['error' => 'Video not found'], 404);
         }
@@ -200,89 +311,36 @@ switch ($action) {
         break;
 
     // -------------------------------------------------------------
-    // VIDEOS: ADD VIDEO (YOUTUBE OR GOOGLE DRIVE)
-    // -------------------------------------------------------------
-    case 'add_video':
-        if ($method !== 'POST') jsonResponse(['error' => 'Method not allowed'], 405);
-        $user = getCurrentUser();
-        if (!$user) jsonResponse(['error' => 'Unauthorized. Please log in.'], 401);
-
-        $projectName = trim($body['project_name'] ?? '');
-        $videoUrl = trim($body['video_url'] ?? $body['youtube_url'] ?? '');
-
-        if (empty($projectName) || empty($videoUrl)) {
-            jsonResponse(['error' => 'Project name and Video URL are required'], 400);
-        }
-
-        $sourceType = 'youtube';
-        $sourceId = null;
-
-        // 1. YouTube Match
-        if (preg_match('/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/i', $videoUrl, $match)) {
-            $sourceType = 'youtube';
-            $sourceId = $match[1];
-        }
-        // 2. Google Drive Match
-        elseif (
-            preg_match('/(?:drive|docs)\.google\.com\/(?:file\/d\/|open\?id=|uc\?id=)([a-zA-Z0-9_-]{20,})/i', $videoUrl, $match) ||
-            preg_match('/[?&]id=([a-zA-Z0-9_-]{20,})/i', $videoUrl, $match) ||
-            preg_match('/\/file\/d\/([a-zA-Z0-9_-]+)/i', $videoUrl, $match)
-        ) {
-            $sourceType = 'google_drive';
-            $sourceId = $match[1];
-        }
-        // 3. Direct Video Link Match
-        elseif (preg_match('/^https?:\/\/.*?\.(mp4|webm|mov|ogg)(\?.*)?$/i', $videoUrl)) {
-            $sourceType = 'direct';
-            $sourceId = $videoUrl;
-        } else {
-            jsonResponse(['error' => 'Please provide a valid YouTube URL or Google Drive link.'], 400);
-        }
-
-        $videoId = bin2hex(random_bytes(16));
-        try {
-            $stmt = $db->prepare('INSERT INTO videos (id, youtube_video_id, source_type, project_name, user_id, owner_name) VALUES (?, ?, ?, ?, ?, ?)');
-            $stmt->execute([$videoId, $sourceId, $sourceType, $projectName, $user['id'], $user['name']]);
-        } catch (Exception $e) {
-            $stmt = $db->prepare('INSERT INTO videos (id, youtube_video_id, project_name, user_id, owner_name) VALUES (?, ?, ?, ?, ?)');
-            $stmt->execute([$videoId, $sourceId, $projectName, $user['id'], $user['name']]);
-        }
-
-        jsonResponse(['id' => $videoId]);
-        break;
-
-    // -------------------------------------------------------------
-    // COMMENTS: LIST COMMENTS FOR VIDEO
+    // COMMENTS: LIST COMMENTS (GET) OR POST A NEW COMMENT (POST)
     // -------------------------------------------------------------
     case 'comments':
-        $videoId = $_GET['video_id'] ?? '';
-        try {
-            $stmt = $db->prepare('SELECT id, video_id, user_id, author_name, content, drawing_data, timestamp_seconds, is_resolved, created_at FROM comments WHERE video_id = ? ORDER BY timestamp_seconds ASC, created_at ASC');
-            $stmt->execute([$videoId]);
-            $comments = $stmt->fetchAll();
-        } catch (PDOException $e) {
-            $stmt = $db->prepare('SELECT id, video_id, user_id, author_name, content, timestamp_seconds, is_resolved, created_at FROM comments WHERE video_id = ? ORDER BY timestamp_seconds ASC, created_at ASC');
-            $stmt->execute([$videoId]);
-            $comments = $stmt->fetchAll();
-        }
-        foreach ($comments as &$c) {
-            $c['timestamp_seconds'] = (float)$c['timestamp_seconds'];
-            $c['is_resolved'] = (bool)$c['is_resolved'];
-            if (!isset($c['drawing_data'])) {
-                $c['drawing_data'] = null;
-            }
-        }
-        jsonResponse($comments);
-        break;
-
-    // -------------------------------------------------------------
-    // COMMENTS: POST A NEW TIMESTAMPED COMMENT
-    // -------------------------------------------------------------
     case 'add_comment':
+        if ($action === 'comments' && $method === 'GET') {
+            $videoId = $_GET['video_id'] ?? '';
+            try {
+                $stmt = $db->prepare('SELECT id, video_id, user_id, author_name, content, drawing_data, timestamp_seconds, is_resolved, created_at FROM comments WHERE video_id = ? ORDER BY timestamp_seconds ASC, created_at ASC');
+                $stmt->execute([$videoId]);
+                $comments = $stmt->fetchAll();
+            } catch (PDOException $e) {
+                $stmt = $db->prepare('SELECT id, video_id, user_id, author_name, content, timestamp_seconds, is_resolved, created_at FROM comments WHERE video_id = ? ORDER BY timestamp_seconds ASC, created_at ASC');
+                $stmt->execute([$videoId]);
+                $comments = $stmt->fetchAll();
+            }
+            foreach ($comments as &$c) {
+                $c['timestamp_seconds'] = (float)$c['timestamp_seconds'];
+                $c['is_resolved'] = (bool)$c['is_resolved'];
+                if (!isset($c['drawing_data'])) {
+                    $c['drawing_data'] = null;
+                }
+            }
+            jsonResponse($comments);
+            break;
+        }
+
         if ($method !== 'POST') jsonResponse(['error' => 'Method not allowed'], 405);
         $user = getCurrentUser();
 
-        $videoId = $body['video_id'] ?? '';
+        $videoId = trim($body['video_id'] ?? $_GET['video_id'] ?? '');
         $content = trim($body['content'] ?? '');
         $drawingData = $body['drawing_data'] ?? null;
         $timestamp = isset($body['timestamp_seconds']) ? (float)$body['timestamp_seconds'] : 0.0;
@@ -300,6 +358,15 @@ switch ($action) {
         $vStmt = $db->prepare('SELECT id, user_id FROM videos WHERE id = ?');
         $vStmt->execute([$videoId]);
         $video = $vStmt->fetch();
+        if (!$video && $videoId === 'sample-cut-demo') {
+            try {
+                $uInsert = $db->prepare('INSERT IGNORE INTO users (id, name, email, password) VALUES (?, ?, ?, ?)');
+                $uInsert->execute(['demo_owner', 'ScrubMark Demo', 'demo@scrubmark.local', 'demo']);
+                $vInsert = $db->prepare("INSERT IGNORE INTO videos (id, youtube_video_id, source_type, project_name, user_id, owner_name) VALUES ('sample-cut-demo', '3iRUwVzRDZQ', 'youtube', 'Cyberpunk City Edit (Sample Cut)', 'demo_owner', 'ScrubMark Demo')");
+                $vInsert->execute();
+                $video = ['id' => 'sample-cut-demo', 'user_id' => 'demo_owner'];
+            } catch (Exception $e) {}
+        }
         if (!$video) {
             jsonResponse(['error' => 'Video not found'], 404);
         }
